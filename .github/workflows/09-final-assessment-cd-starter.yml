@@ -1,0 +1,261 @@
+name: 09 Final Assessment CD
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+env:
+  IMAGE_NAME: tiny-health-app
+  APP_PORT: "8000"
+
+jobs:
+  build-and-push:
+    name: Build and push release image
+    runs-on: ubuntu-latest
+
+    outputs:
+      image_tag: ${{ steps.image-tag.outputs.value }}
+      image_ref: ${{ steps.image-ref.outputs.value }}
+
+    steps:
+      - name: Check required GitHub secrets
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_REGION: ${{ secrets.AWS_REGION }}
+          REGISTRY_HOST: ${{ secrets.REGISTRY_HOST }}
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+        run: |
+          set -e
+
+          missing=0
+
+          for secret_name in \
+            AWS_ACCESS_KEY_ID \
+            AWS_SECRET_ACCESS_KEY \
+            AWS_REGION \
+            REGISTRY_HOST \
+            DEPLOY_HOST \
+            DEPLOY_USER \
+            DEPLOY_SSH_KEY
+          do
+            value="${!secret_name}"
+
+            if [ -z "$value" ]; then
+              echo "::error::$secret_name is missing"
+              missing=1
+            else
+              echo "$secret_name is set"
+            fi
+          done
+
+          if [ "$missing" -ne 0 ]; then
+            exit 1
+          fi
+
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Create image tag
+        id: image-tag
+        run: |
+          set -e
+
+          IMAGE_TAG="$(date -u +%F)-${GITHUB_RUN_ID}"
+
+          echo "Image tag: $IMAGE_TAG"
+          echo "value=$IMAGE_TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Create full image reference
+        id: image-ref
+        env:
+          REGISTRY_HOST: ${{ secrets.REGISTRY_HOST }}
+          IMAGE_TAG: ${{ steps.image-tag.outputs.value }}
+        run: |
+          set -e
+
+          # Remove accidental protocol or trailing slash from REGISTRY_HOST
+          CLEAN_REGISTRY_HOST="${REGISTRY_HOST#https://}"
+          CLEAN_REGISTRY_HOST="${CLEAN_REGISTRY_HOST#http://}"
+          CLEAN_REGISTRY_HOST="${CLEAN_REGISTRY_HOST%/}"
+
+          IMAGE_REF="${CLEAN_REGISTRY_HOST}/${IMAGE_NAME}:${IMAGE_TAG}"
+
+          echo "Image reference: $IMAGE_REF"
+          echo "value=$IMAGE_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Log in to ECR on GitHub runner
+        run: |
+          aws ecr get-login-password --region "${{ secrets.AWS_REGION }}" | docker login "${{ secrets.REGISTRY_HOST }}" \
+            --username AWS \
+            --password-stdin
+
+      - name: Show image reference
+        run: |
+          echo "Image tag: ${{ steps.image-tag.outputs.value }}"
+          echo "Image reference: ${{ steps.image-ref.outputs.value }}"
+
+      - name: Build and push release image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.image-ref.outputs.value }}
+          build-args: |
+            APP_VERSION=${{ steps.image-tag.outputs.value }}
+            COMMIT_SHA=${{ github.sha }}
+            IMAGE_TAG=${{ steps.image-tag.outputs.value }}
+
+  deploy-to-host:
+    name: Deploy to remote host
+    needs:
+      - build-and-push
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Deploy image over SSH
+        uses: appleboy/ssh-action@v1
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_REGION: ${{ secrets.AWS_REGION }}
+          REGISTRY_HOST: ${{ secrets.REGISTRY_HOST }}
+          IMAGE_NAME: ${{ env.IMAGE_NAME }}
+          IMAGE_TAG: ${{ needs.build-and-push.outputs.image_tag }}
+          COMMIT_SHA: ${{ github.sha }}
+          APP_PORT: ${{ env.APP_PORT }}
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          key: ${{ secrets.DEPLOY_SSH_KEY }}
+          envs: AWS_ACCESS_KEY_ID,AWS_SECRET_ACCESS_KEY,AWS_REGION,REGISTRY_HOST,IMAGE_NAME,IMAGE_TAG,COMMIT_SHA,APP_PORT
+          script: |
+            set -euo pipefail
+
+            CONTAINER_NAME="tiny-health-app"
+            DEPLOYED_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+
+            echo "Checking Docker on remote host..."
+            docker --version
+            docker ps
+
+            echo "Checking AWS CLI on remote host..."
+            aws --version
+
+            echo "Cleaning registry host value..."
+            REGISTRY_HOST="${REGISTRY_HOST#https://}"
+            REGISTRY_HOST="${REGISTRY_HOST#http://}"
+            REGISTRY_HOST="${REGISTRY_HOST%/}"
+
+            IMAGE_REF="${REGISTRY_HOST}/${IMAGE_NAME}:${IMAGE_TAG}"
+
+            echo "Remote image reference:"
+            echo "$IMAGE_REF"
+
+            echo "Logging in to ECR from remote host..."
+            aws ecr get-login-password --region "$AWS_REGION" | docker login "$REGISTRY_HOST" \
+              --username AWS \
+              --password-stdin
+
+            echo "Pulling exact image:"
+            echo "$IMAGE_REF"
+            docker pull "$IMAGE_REF"
+
+            echo "Removing old container if it exists..."
+            docker rm -f "$CONTAINER_NAME" 2>/dev/null || true
+
+            echo "Starting new container..."
+            docker run -d \
+              --name "$CONTAINER_NAME" \
+              --restart unless-stopped \
+              -p "${APP_PORT}:${APP_PORT}" \
+              -e APP_ENV="production" \
+              -e APP_VERSION="$IMAGE_TAG" \
+              -e COMMIT_SHA="$COMMIT_SHA" \
+              -e DEPLOYED_AT="$DEPLOYED_AT" \
+              -e IMAGE_TAG="$IMAGE_TAG" \
+              -e DEPLOY_MODE="ssh-docker" \
+              "$IMAGE_REF"
+
+            echo "Waiting for /health on remote host..."
+            for i in $(seq 1 30); do
+              if curl -fsS "http://127.0.0.1:${APP_PORT}/health"; then
+                echo
+                echo "Health check passed"
+                break
+              fi
+
+              if [ "$i" -eq 30 ]; then
+                echo "Health check failed"
+                docker logs "$CONTAINER_NAME" || true
+                exit 1
+              fi
+
+              sleep 2
+            done
+
+            echo "Checking /version..."
+            curl -fsS "http://127.0.0.1:${APP_PORT}/version"
+            echo
+
+            echo "Checking /status..."
+            curl -fsS "http://127.0.0.1:${APP_PORT}/status"
+            echo
+
+            echo "Running container:"
+            docker ps --filter "name=${CONTAINER_NAME}"
+
+      - name: Validate deployed app from GitHub Actions
+        run: |
+          set -euo pipefail
+
+          BASE_URL="http://${{ secrets.DEPLOY_HOST }}:${APP_PORT}"
+
+          echo "Validating deployed app from GitHub runner:"
+          echo "$BASE_URL"
+
+          echo "Checking /health..."
+          curl -fsS "$BASE_URL/health"
+          echo
+
+          echo "Checking /version..."
+          curl -fsS "$BASE_URL/version" | jq .
+          echo
+
+          echo "Checking /status..."
+          curl -fsS "$BASE_URL/status" | jq .
+          echo
+
+          echo "Checking required /version fields..."
+          curl -fsS "$BASE_URL/version" | jq -e '
+            .app_version and
+            .commit_sha and
+            .image_tag
+          '
+
+          echo "Checking required /status fields..."
+          curl -fsS "$BASE_URL/status" | jq -e '
+            .app_version and
+            .commit_sha and
+            .image_tag and
+            .environment and
+            (.deployment_mode or .deploy_mode)
+          '
+
+          echo "Deployment validation passed"
